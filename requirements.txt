@@ -1,0 +1,9 @@
+pandas>=2.2          # CP1: load CSV / Excel / Parquet
+openpyxl>=3.1        # CP1: Excel support for pandas
+pyarrow>=15          # CP1: Parquet support for pandas
+python-dotenv>=1.0   # CP2: read secrets from .env
+sqlglot>=26          # CP2: parse SQL into an AST for validation
+google-genai>=1.0    # CP3-5: Gemini embeddings + tool calling
+streamlit>=1.40      # CP6: web UI
+# dev
+pytest>=8
