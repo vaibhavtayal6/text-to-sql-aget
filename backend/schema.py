@@ -363,9 +363,11 @@ def gemini_embedder(model: str = settings.gemini_embed_model) -> Embedder:
     return embed
 
 
-def build_index(db_path: Path = settings.db_path) -> SchemaIndex:
-    """Hybrid search if a Gemini key is configured, otherwise lexical-only."""
-    return SchemaIndex.from_db(db_path, gemini_embedder() if settings.gemini_api_key else None)
+def build_index(db_path: Path = settings.db_path, provider: str | None = None) -> SchemaIndex:
+    """Hybrid search with Gemini embeddings when Gemini is the provider and a key is set,
+    otherwise lexical-only. In local mode (Ollama) nothing about the schema leaves the machine."""
+    use_gemini = (provider or settings.llm_provider) == "gemini" and settings.gemini_api_key
+    return SchemaIndex.from_db(db_path, gemini_embedder() if use_gemini else None)
 
 
 def main() -> None:

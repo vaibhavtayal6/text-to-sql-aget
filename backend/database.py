@@ -86,8 +86,10 @@ _MATCH_THRESHOLD = 0.95  # share of non-null values that must match before we co
 
 
 def to_identifier(name: object) -> str:
-    """'Txn Date (UTC)' -> 'txn_date_utc'.  Safe, unquoted, snake_case SQL name."""
-    ident = re.sub(r"[^0-9a-zA-Z]+", "_", str(name)).strip("_").lower() or "col"
+    """'Txn Date (UTC)' -> 'txn_date_utc', 'SepalLengthCm' -> 'sepal_length_cm'.
+    Safe, unquoted, snake_case SQL name (word boundaries help the LLM and retrieval)."""
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(name))  # split camelCase, keep 'ID' whole
+    ident = re.sub(r"[^0-9a-zA-Z]+", "_", text).strip("_").lower() or "col"
     if ident[0].isdigit():
         ident = f"c_{ident}"   # identifiers can't start with a digit unquoted
     if ident in _SQL_RESERVED:
@@ -151,15 +153,17 @@ def clean_frame(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
-def _read(path: Path) -> Iterator[tuple[str, pd.DataFrame]]:
-    """Yield (table_name, frame). An Excel workbook yields one table per sheet."""
+def _read(path: Path, max_rows: int | None = None) -> Iterator[tuple[str, pd.DataFrame]]:
+    """Yield (table_name, frame). An Excel workbook yields one table per sheet.
+    `max_rows` caps each table, so a 5 GB download can't exhaust memory."""
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        yield to_identifier(path.stem), pd.read_csv(path)
+        yield to_identifier(path.stem), pd.read_csv(path, nrows=max_rows, low_memory=False)
     elif suffix == ".parquet":
-        yield to_identifier(path.stem), pd.read_parquet(path)
+        frame = pd.read_parquet(path)
+        yield to_identifier(path.stem), frame if max_rows is None else frame.head(max_rows)
     elif suffix in {".xlsx", ".xls"}:
-        sheets = pd.read_excel(path, sheet_name=None)
+        sheets = pd.read_excel(path, sheet_name=None, nrows=max_rows)
         for sheet, frame in sheets.items():
             name = path.stem if len(sheets) == 1 else f"{path.stem}_{sheet}"
             yield to_identifier(name), frame
@@ -167,7 +171,8 @@ def _read(path: Path) -> Iterator[tuple[str, pd.DataFrame]]:
         raise ValueError(f"Unsupported file {path.name}; expected one of {sorted(SUPPORTED_SUFFIXES)}")
 
 
-def ingest(paths: Iterable[Path | str], db_path: Path = settings.db_path, *, fresh: bool = False) -> dict[str, int]:
+def ingest(paths: Iterable[Path | str], db_path: Path = settings.db_path, *, fresh: bool = False,
+           max_rows: int | None = settings.max_table_rows) -> dict[str, int]:
     """Load files into the warehouse. Returns {table: rows_loaded}.
 
     A table with the same name is replaced. `fresh=True` wipes the warehouse
@@ -181,7 +186,7 @@ def ingest(paths: Iterable[Path | str], db_path: Path = settings.db_path, *, fre
     # Writable handle is used ONLY here, at load time - never by the agent.
     with closing(connect(db_path, read_only=False)) as conn:
         for raw in paths:
-            for table, frame in _read(Path(raw)):
+            for table, frame in _read(Path(raw), max_rows):
                 frame = clean_frame(frame)
                 frame.to_sql(table, conn, if_exists="replace", index=False)
                 loaded[table] = len(frame)

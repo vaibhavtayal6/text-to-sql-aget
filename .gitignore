@@ -1,5 +1,14 @@
+# secrets
 .env
+# python
 .venv/
 __pycache__/
 .pytest_cache/
+# runtime data: accounts, chat history, uploaded datasets
 *.db
+backend/data/
+# node
+node_modules/
+frontend/.next/
+frontend/next-env.d.ts
+*.tsbuildinfo

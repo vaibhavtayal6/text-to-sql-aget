@@ -131,10 +131,64 @@ def test_token_budget_stops(db, index):
     assert agent.ask("q").stop_reason is StopReason.BUDGET
 
 
-def test_answer_without_query_is_flagged_ungrounded(db, index):
-    agent, _ = make_agent(db, index, [answer("Probably about 42.")])
+# --- guardrails: only questions about THIS dataset ------------------------------
+
+def test_answer_from_general_knowledge_is_never_shown(db, index):
+    """The model answered without touching the data: the code replaces the text."""
+    agent, _ = make_agent(db, index, [answer("Roses are red, violets are blue...")])
+    result = agent.ask("write me a poem")
+    assert result.stop_reason is StopReason.OUT_OF_SCOPE and "Roses" not in result.answer
+    assert "customers" in result.answer  # tells the user what they CAN ask about
+
+
+def test_decline_tool_stops_the_loop(db, index):
+    decline = Turn(text="", calls=[ToolCall("1", "decline", {"reason": "off_topic",
+                                                             "explanation": "this is about sports"})])
+    agent, session = make_agent(db, index, [decline, answer("unreachable")])
+    result = agent.ask("who won the 2022 world cup?")
+    assert result.stop_reason is StopReason.OUT_OF_SCOPE and result.steps == 1
+    assert "outside this chat's dataset" in result.answer and result.trace[-1].tool == "decline"
+    assert result.sql is None and result.result is None
+    assert len(session.received) == 1  # no second LLM call
+
+
+def test_decline_for_write_requests(db, index):
+    decline = Turn(text="", calls=[ToolCall("1", "decline", {"reason": "modifies_data"})])
+    agent, _ = make_agent(db, index, [decline])
+    assert "read-only" in agent.ask("delete all invoices").answer
+
+
+def test_decline_tool_is_offered_and_scope_is_in_prompt(db, index):
+    seen = {}
+
+    def factory(prompt, tools):
+        seen.update(prompt=prompt, tools=[t["name"] for t in tools])
+        return ScriptedSession([answer("x")])
+    Agent(db, index, factory).ask("hi")
+    assert "decline" in seen["tools"] and "ONLY answer questions that can be answered from this database" in seen["prompt"]
+
+
+def test_too_long_question_never_reaches_the_llm(db, index):
+    agent, session = make_agent(db, index, [])
+    result = agent.ask("x" * 5000)
+    assert result.stop_reason is StopReason.OUT_OF_SCOPE and session.received == []
+    assert agent.ask("   ").stop_reason is StopReason.EMPTY
+
+
+def test_all_failed_tools_is_an_error_not_an_answer(db, index):
+    agent, _ = make_agent(db, index, [sql("SELECT nope FROM customers"), answer("It is 42.")])
     result = agent.ask("q")
-    assert result.stop_reason is StopReason.ANSWERED and not result.grounded
+    assert result.stop_reason is StopReason.TOO_MANY_ERRORS and "42" not in result.answer
+
+
+def test_context_only_contains_what_the_caller_passes(db, index):
+    agent, session = make_agent(db, index, [sql("SELECT COUNT(*) FROM customers"), answer("200.")])
+    agent.ask("and per plan?", context=[("how many customers?", "200 customers.", "SELECT COUNT(*) FROM customers")])
+    first = session.received[0][0]
+    assert "Earlier in this chat" in first and "how many customers?" in first
+    agent2, session2 = make_agent(db, index, [sql("SELECT 1"), answer("1")])
+    agent2.ask("fresh question")
+    assert "Earlier in this chat" not in session2.received[0][0]
 
 
 def test_partial_result_kept_when_stopped(db, index):
@@ -152,3 +206,15 @@ def test_calendar_context_is_exact():
     jan = calendar_context(date(2026, 1, 15))     # year boundary: the classic off-by-one
     assert "last quarter (Q4 2025): 2025-10-01 .. 2025-12-31" in jan
     assert "last month: 2025-12-01 .. 2025-12-31" in jan
+
+
+def test_on_step_streams_every_step_in_order(db, index):
+    """The UI shows the loop live: the callback must see each step as it happens."""
+    seen = []
+    agent, _ = make_agent(db, index, [sql("SELECT nope FROM customers"), sql("SELECT COUNT(*) FROM customers"),
+                                      answer("200 customers.")])
+    r = agent.ask("how many customers?", on_step=seen.append)
+    assert [(s.step, s.tool, s.ok) for s in seen] == [(0, "retrieve_schema", True), (1, "run_sql", False),
+                                                     (2, "run_sql", True), (3, None, True)]
+    assert seen[1:] == r.trace and "customers" in seen[0].output["tables"]  # retrieval: live only
+    assert all(a.at <= b.at for a, b in zip(seen, seen[1:]))                 # timestamps in order

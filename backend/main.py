@@ -3,6 +3,8 @@
     python main.py "which cohort had the best retention last quarter?"
     python main.py --trace "total spending on groceries per plan"   # watch the loop
     python main.py --load bank.xlsx "how much did we spend on rent?" # your data (fresh warehouse)
+    python main.py --url https://huggingface.co/datasets/scikit-learn/iris "average petal length per species"
+    python main.py --provider ollama "..."                           # fully local model
     python main.py                                                   # interactive mode
 """
 
@@ -18,6 +20,7 @@ from agent import AgentResult, StopReason, build_agent
 from config import settings
 from database import describe, ingest, seed_demo
 from llm import LLMError
+from sources import SourceError, download
 
 
 def print_result(r: AgentResult, trace: bool) -> None:
@@ -44,6 +47,8 @@ def main() -> None:
     parser.add_argument("question", nargs="?", help="omit for interactive mode")
     parser.add_argument("--load", nargs="+", type=Path, metavar="FILE",
                         help="CSV/Excel/Parquet files to load into a FRESH warehouse first")
+    parser.add_argument("--url", help="Kaggle / Hugging Face dataset page or direct file link to load first")
+    parser.add_argument("--provider", choices=["gemini", "ollama"], help="LLM backend (default: LLM_PROVIDER)")
     parser.add_argument("--trace", action="store_true", help="show every tool call of the agent loop")
     parser.add_argument("-v", "--verbose", action="store_true", help="log LLM calls (model, latency, tokens)")
     args = parser.parse_args()
@@ -51,7 +56,14 @@ def main() -> None:
     for noisy in ("httpx", "httpx2", "google_genai"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    if args.load:
+    if args.url:
+        try:
+            source, files = download(args.url, settings.data_dir / "downloads")
+        except SourceError as e:
+            raise SystemExit(str(e)) from None
+        print(f"Downloaded {source.label}: {', '.join(f.name for f in files)}")
+        ingest(files, settings.db_path, fresh=True)
+    elif args.load:
         ingest(args.load, settings.db_path, fresh=True)
     elif not settings.db_path.exists():
         print("No warehouse yet: building the demo dataset...")
@@ -59,7 +71,7 @@ def main() -> None:
     print("Tables: " + ", ".join(f"{t} ({n:,})" for t, n in describe(settings.db_path).items()))
 
     try:
-        agent = build_agent(settings.db_path)
+        agent = build_agent(settings.db_path, args.provider)
     except LLMError as e:
         raise SystemExit(str(e)) from None
 

@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+/* Dark, low-contrast surfaces with one blue accent. */
+@theme inline {
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+  --color-bg: #18181b;
+  --color-panel: #1f1f23;
+  --color-panel-2: #26262b;
+  --color-line: #2e2e34;
+  --color-side: #131316;
+  --color-muted: #8b8b93;
+  --color-accent: #3b82f6;
+}
+
+html, body { height: 100%; }
+body { background: var(--color-bg); color: #e4e4e7; font-family: var(--font-sans), system-ui, sans-serif; }
+::selection { background: rgb(59 130 246 / 0.35); }
+* { scrollbar-width: thin; scrollbar-color: #3a3a42 transparent; }
+
+/* --- Activity timeline: the agent loop as a vertical rail of dots ---------------- */
+.tl-row { position: relative; display: flex; align-items: center; gap: .5rem; padding: .38rem 0 .38rem 52px; }
+.tl-row::before {                      /* rail segment connecting this dot to the one above */
+  content: ""; position: absolute; left: 9px; top: -14px; bottom: 50%; width: 2px; background: #3b82f6;
+}
+.tl-first::before { display: none; }
+.tl-phase + .tl-row::before { top: -34px; }
+.tl-dot { position: absolute; left: 6px; top: 50%; width: 8px; height: 8px; margin-top: -4px;
+  border-radius: 9999px; background: #3b82f6; box-shadow: 0 0 0 3px rgb(59 130 246 / .18); }
+.tl-branch .tl-dot { left: 22px; }
+.tl-branch::after {                    /* the curve: a retry branches off the main rail */
+  content: ""; position: absolute; left: 9px; top: -14px; width: 15px; height: calc(50% + 14px);
+  border-left: 2px solid #a78bfa; border-bottom: 2px solid #a78bfa; border-bottom-left-radius: 12px;
+}
+.tl-fail .tl-dot { background: #f87171; box-shadow: 0 0 0 3px rgb(248 113 113 / .18); }
+.tl-ok .tl-dot { background: #34d399; box-shadow: 0 0 0 3px rgb(52 211 153 / .18); }
+.tl-warn .tl-dot { background: #f59e0b; box-shadow: 0 0 0 3px rgb(245 158 11 / .18); }
+.tl-pending .tl-dot { animation: tl-pulse 1s ease-in-out infinite; }
+@keyframes tl-pulse { 50% { opacity: .25; } }
+.tl-px {                               /* tiny 3x3 "pixel" glyph per actor */
+  width: 11px; height: 11px; flex: none; background-size: 4px 4px; background-position: -.5px -.5px;
+  background-image: radial-gradient(var(--c) 1.3px, transparent 1.6px);
+}
+
+/* Answers rendered from Markdown */
+.prose-answer p { margin: .35rem 0; line-height: 1.65; }
+.prose-answer ul { list-style: disc; padding-left: 1.3rem; margin: .4rem 0; }
+.prose-answer ol { list-style: decimal; padding-left: 1.3rem; margin: .4rem 0; }
+.prose-answer li { margin: .15rem 0; }
+.prose-answer strong { color: #fafafa; }
+.prose-answer code { background: #2a2a30; padding: 1px 5px; border-radius: 5px; font-size: .85em; }
+.prose-answer table { margin: .5rem 0; border-collapse: collapse; font-size: .9em; }
+.prose-answer th, .prose-answer td { border: 1px solid #2e2e34; padding: .25rem .6rem; }

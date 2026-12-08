@@ -1,0 +1,39 @@
+# One command runs both services:   docker compose up --build   ->   http://localhost:3000
+#
+#   browser ──> frontend (Next.js :3000) ──/api/*──> backend (FastAPI :8000, private) ──> Gemini / Ollama
+#
+# Only the frontend is published; the backend is reachable only inside this network.
+services:
+  backend:
+    build: ./backend
+    env_file: ./backend/.env          # GEMINI_API_KEY etc. (copy backend/.env.example)
+    environment:
+      T2S_CORS_ORIGINS: http://localhost:3088
+      # Set to "true" when serving over HTTPS so the session cookie is HTTPS-only.
+      T2S_COOKIE_SECURE: "false"
+      # Local models: Ollama running on the host machine.
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - t2s-data:/data                # accounts, chat history and datasets survive restarts
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    environment:
+      BACKEND_URL: http://backend:8088
+    ports:
+      - "3088:3088"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  t2s-data:

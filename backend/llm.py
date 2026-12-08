@@ -1,4 +1,4 @@
-"""The LLM adapter: the ONLY file that knows about Gemini.
+"""The LLM adapter: the ONLY file that knows about Gemini or Ollama.
 
 The agent loop (agent.py) talks to a tiny interface:
 
@@ -11,11 +11,13 @@ Why an adapter?
     * The loop stays readable: no SDK types, no Content/Part plumbing.
     * Tests replace the LLM with a scripted fake (test_agent.py), so the loop's
       logic is tested offline, deterministically and for free.
-    * Switching to Claude/OpenAI later means writing one new Session class.
+    * Switching provider means writing one new Session class. OpenAICompatSession
+      (below) is exactly that: the same loop runs on a LOCAL model via Ollama.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Callable
@@ -159,3 +161,81 @@ def gemini_session_factory(models: list[str] | None = None) -> SessionFactory:
     )
     chain = models or [settings.gemini_model, *settings.gemini_fallback_models]
     return lambda system_prompt, tool_specs: GeminiSession(client, chain, system_prompt, tool_specs)
+
+
+class OpenAICompatSession:
+    """One conversation with any OpenAI-compatible chat API: Ollama, LM Studio,
+    llama.cpp server, vLLM. Used for LOCAL mode, where no data leaves the machine.
+
+    Same contract as GeminiSession, different wire format:
+      * history is a list of {"role": ..., "content": ...} messages;
+      * tool results go back as role="tool" messages carrying the call's id;
+      * allow_tools=False -> the tools are simply not sent, so the model must answer in text.
+    """
+
+    def __init__(self, base_url: str, model: str, system_prompt: str, tool_specs: list[dict[str, Any]],
+                 *, timeout_s: float = 300, post: Callable[..., Any] | None = None):
+        import requests
+
+        self.model, self._url, self._timeout = model, f"{base_url}/v1/chat/completions", timeout_s
+        self._post = post or requests.post  # injectable: tests pass a fake, no server needed
+        self._tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                         "parameters": t["parameters"]}} for t in tool_specs]
+        self._history: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+
+    def send(self, message: Message, allow_tools: bool = True) -> Turn:
+        for item in ([message] if isinstance(message, str) else message):
+            if isinstance(item, str):
+                self._history.append({"role": "user", "content": item})
+            else:
+                self._history.append({"role": "tool", "tool_call_id": item.call.id or item.call.name,
+                                      "name": item.call.name, "content": json.dumps(item.payload, default=str)})
+        body: dict[str, Any] = {"model": self.model, "messages": self._history, "temperature": 0}
+        if allow_tools:
+            body["tools"] = self._tools
+
+        started = time.perf_counter()
+        try:
+            response = self._post(self._url, json=body, timeout=self._timeout)
+            response.raise_for_status()
+            data = response.json()
+        except Exception as e:  # server not running, model not pulled, timeout...
+            raise LLMError(f"Local model request failed ({self.model} at {self._url}): {e}. "
+                           f"Is Ollama running, and did you `ollama pull {self.model}`?") from e
+        usage = data.get("usage") or {}
+        tokens = int(usage.get("total_tokens") or 0)
+        log.info("%s answered in %.1fs (%s tokens)", self.model, time.perf_counter() - started, tokens)
+
+        choices = data.get("choices") or []
+        if not choices:
+            return Turn(text="", tokens=tokens)
+        reply = choices[0].get("message") or {}
+        self._history.append({k: v for k, v in reply.items() if k in ("role", "content", "tool_calls")}
+                             | {"role": "assistant"})
+        calls = []
+        for i, c in enumerate(reply.get("tool_calls") or []):
+            fn = c.get("function") or {}
+            args = fn.get("arguments") or {}
+            if isinstance(args, str):  # OpenAI format sends a JSON string; some servers a dict
+                try:
+                    args = json.loads(args or "{}")
+                except json.JSONDecodeError:
+                    args = {"_raw": args}  # Toolbox reports BadArguments -> the model retries
+            calls.append(ToolCall(c.get("id") or f"call_{i}", fn.get("name", ""), args))
+        return Turn(text=reply.get("content") or "", calls=calls, tokens=tokens)
+
+
+def ollama_session_factory(model: str | None = None) -> SessionFactory:
+    model = model or settings.ollama_model
+    return lambda system_prompt, tool_specs: OpenAICompatSession(
+        settings.ollama_base_url, model, system_prompt, tool_specs)
+
+
+def session_factory(provider: str | None = None) -> SessionFactory:
+    """Pick the LLM backend from config (LLM_PROVIDER) or an explicit override."""
+    provider = (provider or settings.llm_provider).lower()
+    if provider == "gemini":
+        return gemini_session_factory()
+    if provider == "ollama":
+        return ollama_session_factory()
+    raise LLMError(f"Unknown LLM_PROVIDER '{provider}': use 'gemini' or 'ollama'.")
