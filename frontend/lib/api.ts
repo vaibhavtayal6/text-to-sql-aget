@@ -3,7 +3,7 @@
  * (proxied to the backend), so the httpOnly session cookie is sent automatically.
  */
 
-export type User = { id: string; email: string; name: string };
+export type User = { id: string; email: string; name: string; guest: boolean };
 
 export type Config = {
   providers: string[];
@@ -12,6 +12,7 @@ export type Config = {
   ollama_model: string;
   limits: { max_rows: number; query_timeout_s: number; max_steps: number; max_upload_mb: number };
   chats_page_size: number;
+  questions_per_hour: number;
 };
 
 export type DatasetKind = "demo" | "upload" | "url";
@@ -106,7 +107,8 @@ const body = (data: unknown) => JSON.stringify(data);
 export const api = {
   me: () => request<User>("/auth/me"),
   login: (email: string, password: string) =>
-    request<User>("/auth/login", { method: "POST", body: body({ email, password }) }),
+    request<User & { moved_chats: number }>("/auth/login", { method: "POST", body: body({ email, password }) }),
+  guest: () => request<User>("/auth/guest", { method: "POST" }),
   register: (email: string, password: string, name: string) =>
     request<User>("/auth/register", { method: "POST", body: body({ email, password, name }) }),
   logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),

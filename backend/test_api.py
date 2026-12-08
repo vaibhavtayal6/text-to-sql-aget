@@ -1,6 +1,7 @@
 """Checkpoint 12 tests: the HTTP API, end to end, offline (scripted fake LLM, temp storage)."""
 
 import json
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -41,6 +42,13 @@ def upload(client, name="sales.csv", content=CSV):
 
 
 # --- accounts ------------------------------------------------------------------
+
+def guest_with_chat(client):
+    assert client.post("/api/auth/guest").json()["guest"] is True
+    ds = upload(client)
+    chat = client.post("/api/chats", json={"dataset_id": ds["id"]}).json()
+    return ds, chat
+
 
 def test_signup_login_logout(client):
     assert client.get("/api/auth/me").status_code == 401                 # nothing without a session
@@ -178,3 +186,73 @@ def test_off_topic_question_streams_a_decline(client, monkeypatch):
     chat = client.post("/api/chats", json={"dataset_id": upload(client)["id"]}).json()
     result = events(client.post(f"/api/chats/{chat['id']}/ask", json={"question": "write a poem"}).text)[-1][1]
     assert result["stop_reason"] == "out_of_scope" and result["result"] is None
+
+
+# --- guest mode ----------------------------------------------------------------
+
+def test_guest_can_use_the_app_without_an_account(client):
+    me = client.post("/api/auth/guest").json()
+    assert me["guest"] and me["email"] == ""                          # no fake email shown to the UI
+    assert client.post("/api/auth/guest").json()["id"] == me["id"]    # calling again keeps the session
+    ds = upload(client)
+    assert client.get(f"/api/datasets/{ds['id']}").status_code == 200
+    guest_login = client.post("/api/auth/login", json={"email": f"guest-{me['id'][:12]}@guest.invalid", "password": "!"})
+    assert guest_login.status_code == 401                             # a guest account can't be logged into
+
+
+def test_signup_from_guest_mode_keeps_the_chats(client):
+    ds, chat = guest_with_chat(client)
+    guest_cookie = client.cookies.get(api.COOKIE)
+    user = signup(client)
+    assert user["guest"] is False
+    assert [c["id"] for c in client.get("/api/chats").json()["items"]] == [chat["id"]]
+    assert client.get(f"/api/datasets/{ds['id']}").status_code == 200
+    client.cookies.clear()
+    client.cookies.set(api.COOKIE, guest_cookie)                      # the old guest token is dead
+    assert client.get("/api/auth/me").status_code == 401
+
+
+def test_login_from_guest_mode_moves_the_chats(client):
+    signup(client, email="bob@example.com")
+    client.post("/api/datasets/demo")                                 # Bob already has a Demo entry
+    client.post("/api/auth/logout")
+    _, chat = guest_with_chat(client)
+    client.post("/api/datasets/demo")                                 # ...and so does the guest
+    demo_chat = client.post("/api/chats", json={"dataset_id": client.get("/api/datasets").json()[0]["id"]}).json()
+    r = client.post("/api/auth/login", json={"email": "bob@example.com", "password": "correct horse"})
+    assert r.status_code == 200 and r.json()["moved_chats"] == 2
+    ids = {c["id"] for c in client.get("/api/chats").json()["items"]}
+    assert ids == {chat["id"], demo_chat["id"]}
+    kinds = [d["kind"] for d in client.get("/api/datasets").json()]
+    assert kinds.count("demo") == 1                                   # demos merged, not duplicated
+
+
+def test_leaving_guest_mode_deletes_its_data(client, tmp_path):
+    ds, _ = guest_with_chat(client)
+    folder = next((tmp_path / "data" / "datasets").iterdir())
+    client.post("/api/auth/logout")
+    assert not folder.exists()
+    signup(client)
+    assert client.get(f"/api/datasets/{ds['id']}").status_code == 404
+
+
+def test_expired_guests_are_purged(client, tmp_path):
+    guest_with_chat(client)
+    with api.auth._conn() as conn:                                     # simulate an expired session
+        conn.execute("UPDATE sessions SET expires_at = 0")
+    client.cookies.clear()
+    client.post("/api/auth/guest")                                    # next guest triggers housekeeping
+    assert list((tmp_path / "data" / "datasets").iterdir()) == []
+
+
+def test_guests_have_a_smaller_question_budget(client, monkeypatch):
+    monkeypatch.setattr(api, "settings", replace(api.settings, guest_questions_per_hour=1))
+    _, chat = guest_with_chat(client)
+    monkeypatch.setattr(api, "_factory", lambda provider: (lambda prompt, tools: Scripted([Turn(text="hi")])))
+    client.post(f"/api/chats/{chat['id']}/ask", json={"question": "total amount?"})
+    r = client.post(f"/api/chats/{chat['id']}/ask", json={"question": "total amount?"})
+    assert r.status_code == 429 and "free account" in r.json()["detail"]
+
+
+def test_responses_identify_the_api(client):
+    assert client.get("/api/health").headers["X-T2S-API"] == "1"

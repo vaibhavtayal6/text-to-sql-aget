@@ -41,7 +41,7 @@ from guard import QueryResult
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS datasets (
     id         TEXT PRIMARY KEY,
-    owner      TEXT NOT NULL,        -- anonymous browser id: visitors never see each other's data
+    owner      TEXT NOT NULL,        -- user id (auth.py): users never see each other's data
     label      TEXT NOT NULL,        -- 'Demo: SaaS + finance', 'ledger.xlsx', 'HF: owner/name'
     kind       TEXT NOT NULL,        -- demo | upload | url
     folder     TEXT NOT NULL,        -- the dataset's own folder (files + warehouse)
@@ -221,6 +221,25 @@ class History:
             folder = ds.folder.resolve()
             if folder.is_relative_to(self.data_dir.resolve()) and folder != self.data_dir.resolve():
                 shutil.rmtree(folder, ignore_errors=True)
+
+    def transfer(self, from_owner: str, to_owner: str) -> int:
+        """Log in from guest mode: the guest's datasets and chats move to the account.
+        Both may have the shared Demo: then the guest's demo chats join the account's
+        Demo entry instead of creating a second one. Returns the number of chats moved."""
+        with closing(self._conn()) as conn, conn:
+            demos = dict(conn.execute("SELECT owner, id FROM datasets WHERE kind = 'demo' AND owner IN (?, ?)",
+                                      (from_owner, to_owner)).fetchall())
+            if from_owner in demos and to_owner in demos:
+                conn.execute("UPDATE conversations SET dataset_id = ? WHERE dataset_id = ?",
+                             (demos[to_owner], demos[from_owner]))
+                conn.execute("DELETE FROM datasets WHERE id = ?", (demos[from_owner],))
+            conn.execute("UPDATE datasets SET owner = ? WHERE owner = ?", (to_owner, from_owner))
+            return conn.execute("UPDATE conversations SET owner = ? WHERE owner = ?", (to_owner, from_owner)).rowcount
+
+    def delete_owner(self, owner: str) -> None:
+        """Everything a user owns: datasets (with their files), chats, messages."""
+        for ds in self.datasets(owner):
+            self.delete_dataset(ds.id, owner)
 
     # --- chats ------------------------------------------------------------------
 

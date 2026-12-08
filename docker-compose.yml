@@ -1,8 +1,9 @@
-# One command runs both services:   docker compose up --build   ->   http://localhost:3000
+# One command runs both services:   docker compose up --build   ->   http://localhost:3088
 #
-#   browser ──> frontend (Next.js :3000) ──/api/*──> backend (FastAPI :8000, private) ──> Gemini / Ollama
+#   browser ──:3088──> frontend (Next.js, listens on :3000 inside) ──/api/*──> backend (FastAPI :8000, private)
 #
 # Only the frontend is published; the backend is reachable only inside this network.
+# Ports are "HOST:CONTAINER": change the LEFT number to publish elsewhere, never the right one.
 services:
   backend:
     build: ./backend
@@ -27,9 +28,9 @@ services:
   frontend:
     build: ./frontend
     environment:
-      BACKEND_URL: http://backend:8088
+      BACKEND_URL: http://backend:8000      # service name + the port uvicorn listens on
     ports:
-      - "3088:3088"
+      - "3088:3000"
     depends_on:
       backend:
         condition: service_healthy

@@ -34,7 +34,7 @@ export default function ChatPage() {
 }
 
 function ChatView({ id }: { id: string }) {
-  const { provider, datasets, refreshChats, refreshDatasets } = useWorkspace();
+  const { provider, datasets, refreshChats, refreshDatasets, promptSave } = useWorkspace();
   const [chat, setChat] = useState<Chat | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [suggestions, setSuggestions] = useState<string[]>([]);
@@ -69,6 +69,7 @@ function ChatView({ id }: { id: string }) {
       onResult: (r) => {
         setMessages((m) => [...m, { role: "assistant", result: r }]);
         setPending(null);
+        setTimeout(() => promptSave(), 1500);   // guests: offer to save, once they have something worth keeping
       },
       onError: (msg) => {
         setError(msg);

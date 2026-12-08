@@ -84,6 +84,9 @@ class Settings:
     max_table_rows: int = int(os.getenv("T2S_MAX_TABLE_ROWS", "2000000"))   # bigger files are truncated on load
     # Public demo protection: questions per user per hour (0 = unlimited).
     max_questions_per_hour: int = int(os.getenv("T2S_MAX_QUESTIONS_PER_HOUR", "0"))
+    # Guests (no account) get a smaller budget: they cost API quota but can't be contacted.
+    guest_questions_per_hour: int = int(os.getenv("T2S_GUEST_QUESTIONS_PER_HOUR", "20"))
+    guests_per_ip_per_hour: int = int(os.getenv("T2S_GUESTS_PER_IP_PER_HOUR", "20"))
 
     # --- API + accounts (CP12) -------------------------------------------------
     session_days: float = float(os.getenv("T2S_SESSION_DAYS", "14"))

@@ -10,7 +10,7 @@
  */
 import type { NextRequest } from "next/server";
 
-const BACKEND = process.env.BACKEND_URL ?? "http://localhost:8000";
+const BACKEND = process.env.BACKEND_URL ?? "http://localhost:8001";
 // Hop-by-hop headers belong to one connection and must not be forwarded.
 const DROP_REQUEST = ["host", "connection", "content-length", "transfer-encoding", "keep-alive"];
 const DROP_RESPONSE = ["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive"];
@@ -33,7 +33,16 @@ async function forward(request: NextRequest, { params }: { params: Promise<{ pat
       cache: "no-store",
     });
   } catch {
-    return Response.json({ detail: "The backend is not reachable. Is it running?" }, { status: 502 });
+    return Response.json({ detail: `The backend is not reachable at ${BACKEND}. Is it running?` }, { status: 502 });
+  }
+  // Every response from our API carries this header. Without it, some OTHER server is
+  // listening on BACKEND_URL (e.g. another project on port 8000): say so plainly
+  // instead of passing on its HTML error page.
+  if (upstream.headers.get("x-t2s-api") !== "1") {
+    return Response.json(
+      { detail: `Another service answered at ${BACKEND}, not the SQL agent API. Start the backend and point BACKEND_URL at it.` },
+      { status: 502 },
+    );
   }
   const out = new Headers(upstream.headers);
   DROP_RESPONSE.forEach((h) => out.delete(h));

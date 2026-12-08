@@ -12,3 +12,5 @@ node_modules/
 frontend/.next/
 frontend/next-env.d.ts
 *.tsbuildinfo
+# server backups (deploy/backup.sh)
+backups/

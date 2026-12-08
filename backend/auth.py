@@ -14,6 +14,10 @@ visible and testable:
   * Login errors never say WHICH part was wrong ("email or password is incorrect"),
     so the login form can't be used to discover who has an account.
   * Brute force: failed logins per email are throttled in memory.
+  * Guests: "try it without an account" creates a real but temporary user
+    (is_guest = 1, no usable password). Because a guest IS a user, every isolation
+    check in history.py works unchanged. Signing up upgrades the guest in place, so
+    nothing is lost; abandoned guests are purged once their session has expired.
 
 The user id becomes the `owner` of datasets and chats in history.py, which already
 filters every query by owner: users can never see each other's data.
@@ -41,8 +45,9 @@ CREATE TABLE IF NOT EXISTS users (
     id            TEXT PRIMARY KEY,
     email         TEXT NOT NULL UNIQUE,      -- stored lower-case
     name          TEXT NOT NULL,
-    password_hash TEXT NOT NULL,             -- scrypt$n$r$p$salt$hash
-    created_at    REAL NOT NULL
+    password_hash TEXT NOT NULL,             -- scrypt$n$r$p$salt$hash ('!' for guests: matches nothing)
+    created_at    REAL NOT NULL,
+    is_guest      INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,             -- sha256 of the cookie value, never the value itself
@@ -69,6 +74,10 @@ class User:
     id: str
     email: str
     name: str
+    guest: bool = False
+
+
+GUEST_DOMAIN = "guest.invalid"   # .invalid is reserved (RFC 2606): never a real mailbox
 
 
 # --- passwords ---------------------------------------------------------------
@@ -108,35 +117,78 @@ class Auth:
         self._dummy_hash = hash_password(secrets.token_hex(8))
         with closing(self._conn()) as conn:
             conn.executescript(_SCHEMA)
+            if "is_guest" not in [r[1] for r in conn.execute("PRAGMA table_info(users)")]:
+                conn.execute("ALTER TABLE users ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0")  # pre-guest DBs
+                conn.commit()
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path)
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
-    def register(self, email: str, password: str, name: str = "") -> User:
+    @staticmethod
+    def _validate(email: str, password: str, name: str) -> tuple[str, str]:
         email = email.strip().lower()
-        if not _EMAIL.match(email) or len(email) > 254:
+        if not _EMAIL.match(email) or len(email) > 254 or email.endswith("@" + GUEST_DOMAIN):
             raise AuthError("Enter a valid email address.")
         if len(password) < MIN_PASSWORD:
             raise AuthError(f"Password must be at least {MIN_PASSWORD} characters.")
         if len(password) > 256:
             raise AuthError("Password is too long.")
-        name = " ".join(name.split())[:60] or email.split("@")[0]
+        return email, " ".join(name.split())[:60] or email.split("@")[0]
+
+    def register(self, email: str, password: str, name: str = "") -> User:
+        email, name = self._validate(email, password, name)
         user = User(uuid.uuid4().hex, email, name)
         try:
             with closing(self._conn()) as conn, conn:
-                conn.execute("INSERT INTO users VALUES (?,?,?,?,?)",
+                conn.execute("INSERT INTO users VALUES (?,?,?,?,?,0)",
                              (user.id, email, name, hash_password(password), time.time()))
         except sqlite3.IntegrityError:
             raise AuthError("An account with this email already exists. Log in instead.") from None
         return user
 
+    # --- guests -----------------------------------------------------------------
+
+    def create_guest(self) -> User:
+        user_id = uuid.uuid4().hex
+        user = User(user_id, f"guest-{user_id[:12]}@{GUEST_DOMAIN}", "Guest", guest=True)
+        with closing(self._conn()) as conn, conn:
+            conn.execute("INSERT INTO users VALUES (?,?,?,'!',?,1)", (user.id, user.email, user.name, time.time()))
+        return user
+
+    def upgrade_guest(self, guest: User, email: str, password: str, name: str = "") -> User:
+        """Sign-up from guest mode: the SAME user id gets an email and password, so every
+        dataset and chat the guest made simply stays theirs. No data has to move."""
+        email, name = self._validate(email, password, name)
+        try:
+            with closing(self._conn()) as conn, conn:
+                changed = conn.execute("UPDATE users SET email = ?, name = ?, password_hash = ?, is_guest = 0 "
+                                       "WHERE id = ? AND is_guest = 1",
+                                       (email, name, hash_password(password), guest.id)).rowcount
+        except sqlite3.IntegrityError:
+            raise AuthError("An account with this email already exists. Log in instead.") from None
+        if not changed:
+            raise AuthError("This session is not a guest session.")
+        return User(guest.id, email, name)
+
+    def expired_guests(self) -> list[str]:
+        """Guests with no live session left: nobody can ever reach their data again."""
+        with closing(self._conn()) as conn:
+            rows = conn.execute("SELECT id FROM users u WHERE is_guest = 1 AND NOT EXISTS "
+                                "(SELECT 1 FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?)",
+                                (time.time(),)).fetchall()
+        return [r[0] for r in rows]
+
+    def delete_user(self, user_id: str) -> None:
+        with closing(self._conn()) as conn, conn:  # sessions go with it (ON DELETE CASCADE)
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
     def login(self, email: str, password: str) -> User:
         email = email.strip().lower()
         self._throttle(email)
         with closing(self._conn()) as conn:
-            row = conn.execute("SELECT id, email, name, password_hash FROM users WHERE email = ?",
+            row = conn.execute("SELECT id, email, name, password_hash FROM users WHERE email = ? AND is_guest = 0",
                                (email,)).fetchone()
         if not verify_password(password, row[3] if row else self._dummy_hash) or row is None:
             self._failed[email].append(time.monotonic())
@@ -165,9 +217,9 @@ class Auth:
         if not token:
             return None
         with closing(self._conn()) as conn:
-            row = conn.execute("SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id "
+            row = conn.execute("SELECT u.id, u.email, u.name, u.is_guest FROM sessions s JOIN users u ON u.id = s.user_id "
                                "WHERE s.token_hash = ? AND s.expires_at > ?", (_token_hash(token), time.time())).fetchone()
-        return User(*row) if row else None
+        return User(row[0], row[1], row[2], bool(row[3])) if row else None
 
     def logout(self, token: str | None) -> None:
         if token:

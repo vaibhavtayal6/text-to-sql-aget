@@ -10,6 +10,7 @@ Why a separate backend?
 
 The API adds NO agent logic. It only does what an API must:
   * who are you?   -> session cookie -> User (auth.py); every route below needs one;
+                      "try without an account" makes a guest user (POST /api/auth/guest);
   * may you?       -> every dataset/chat lookup is filtered by user id (history.py);
   * stream it      -> POST /api/chats/{id}/ask returns Server-Sent Events: one event per
                       loop step, so the frontend draws the activity timeline live;
@@ -62,12 +63,21 @@ DEMO_QUESTIONS = [
     "Monthly invoiced revenue over the last 6 months",
 ]
 
-app = FastAPI(title="SQL Analyst Agent API", version="1.0")
+app = FastAPI(title="Querent API", version="1.0")
 app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins), allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
 
 store = History()
 auth = Auth()
+
+
+@app.middleware("http")
+async def identify(request: Request, call_next):
+    # Lets the frontend proxy tell OUR API apart from some other server that happens
+    # to listen on BACKEND_URL (a classic "port 8000 is already taken" mix-up).
+    response = await call_next(request)
+    response.headers["X-T2S-API"] = "1"
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -89,8 +99,12 @@ def _set_session(response: Response, user: User) -> None:
                         httponly=True, samesite="lax", secure=settings.cookie_secure, path="/")
 
 
-def _user_json(u: User) -> dict[str, str]:
-    return {"id": u.id, "email": u.email, "name": u.name}
+def _user_json(u: User) -> dict[str, Any]:
+    return {"id": u.id, "email": "" if u.guest else u.email, "name": u.name, "guest": u.guest}
+
+
+def _end_session(request: Request) -> None:
+    auth.logout(request.cookies.get(COOKIE))  # a new login always gets a NEW token (no session fixation)
 
 
 class Credentials(BaseModel):
@@ -100,28 +114,72 @@ class Credentials(BaseModel):
 
 
 @app.post("/api/auth/register")
-def register(body: Credentials, response: Response) -> dict:
+def register(body: Credentials, request: Request, response: Response) -> dict:
+    current = auth.user_for(request.cookies.get(COOKIE))
     try:
-        user = auth.register(body.email, body.password, body.name)
+        if current and current.guest:   # "save my chats": the guest becomes the account
+            user = auth.upgrade_guest(current, body.email, body.password, body.name)
+        else:
+            user = auth.register(body.email, body.password, body.name)
     except AuthError as e:
         raise HTTPException(400, str(e)) from None
+    _end_session(request)
     _set_session(response, user)
     return _user_json(user)
 
 
 @app.post("/api/auth/login")
-def login(body: Credentials, response: Response) -> dict:
+def login(body: Credentials, request: Request, response: Response) -> dict:
+    current = auth.user_for(request.cookies.get(COOKIE))
     try:
         user = auth.login(body.email, body.password)
     except AuthError as e:
         raise HTTPException(401, str(e)) from None
+    moved = 0
+    if current and current.guest:       # log in from guest mode: bring the guest's chats along
+        moved = store.transfer(current.id, user.id)
+        auth.delete_user(current.id)
+    _end_session(request)
+    _set_session(response, user)
+    return {**_user_json(user), "moved_chats": moved}
+
+
+_guests_by_ip: dict[str, deque[float]] = defaultdict(deque)
+
+
+@app.post("/api/auth/guest")
+def guest(request: Request, response: Response) -> dict:
+    """Try it without an account. A session that already exists (guest or not) is kept."""
+    current = auth.user_for(request.cookies.get(COOKIE))
+    if current:
+        return _user_json(current)
+    ip, now = request.client.host if request.client else "?", time.monotonic()
+    recent = _guests_by_ip[ip]
+    while recent and now - recent[0] > 3600:
+        recent.popleft()
+    if len(recent) >= settings.guests_per_ip_per_hour:
+        raise HTTPException(429, "Too many guest sessions from this network. Create an account instead.")
+    recent.append(now)
+    _purge_expired_guests()
+    user = auth.create_guest()
     _set_session(response, user)
     return _user_json(user)
 
 
+def _purge_expired_guests() -> None:
+    """Housekeeping: a guest whose session expired can never come back, so drop their data."""
+    for user_id in auth.expired_guests():
+        store.delete_owner(user_id)
+        auth.delete_user(user_id)
+
+
 @app.post("/api/auth/logout")
 def logout(request: Request, response: Response) -> dict:
-    auth.logout(request.cookies.get(COOKIE))  # revoke server-side, not just forget the cookie
+    user = auth.user_for(request.cookies.get(COOKIE))
+    _end_session(request)               # revoke server-side, not just forget the cookie
+    if user and user.guest:             # leaving guest mode: nobody can reach this data again
+        store.delete_owner(user.id)
+        auth.delete_user(user.id)
     response.delete_cookie(COOKIE, path="/")
     return {"ok": True}
 
@@ -147,6 +205,7 @@ def config(user: CurrentUser) -> dict:
         "limits": {"max_rows": settings.max_rows, "query_timeout_s": settings.query_timeout_s,
                    "max_steps": settings.agent_max_steps, "max_upload_mb": settings.max_download_mb},
         "chats_page_size": settings.chats_page_size,
+        "questions_per_hour": _question_limit(user),
     }
 
 
@@ -430,15 +489,23 @@ def _factory(provider: str):
 _asked: dict[str, deque[float]] = defaultdict(deque)
 
 
+def _question_limit(user: User) -> int:
+    """Questions per hour (0 = unlimited). Guests get the smaller of the two budgets."""
+    limits = [n for n in (settings.max_questions_per_hour,
+                          settings.guest_questions_per_hour if user.guest else 0) if n]
+    return min(limits, default=0)
+
+
 def _rate_limit(user: User) -> None:
-    limit = settings.max_questions_per_hour
+    limit = _question_limit(user)
     if not limit:
         return
     times, now = _asked[user.id], time.monotonic()
     while times and now - times[0] > 3600:
         times.popleft()
     if len(times) >= limit:
-        raise HTTPException(429, f"This demo allows {limit} questions per hour. Try again later.")
+        hint = " Create a free account for more." if user.guest else ""
+        raise HTTPException(429, f"You've reached {limit} questions this hour. Try again later.{hint}")
     times.append(now)
 
 

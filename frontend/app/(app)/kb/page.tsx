@@ -40,12 +40,12 @@ export default function KnowledgeBasePage() {
       <div className="text-sm text-zinc-400"><span className="text-zinc-200">Knowledge Base</span></div>
       <div className="mt-2 flex items-center justify-between">
         <h1 className="text-3xl font-semibold">Datasets</h1>
-        <Link href="/" className="inline-flex items-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-500">
+        <Link href="/app" className="inline-flex items-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-500">
           <Plus className="size-4" /> Add dataset
         </Link>
       </div>
       {datasets.length === 0 ? (
-        <p className="mt-10 text-zinc-400">Your knowledge base is empty. <Link href="/" className="text-blue-400 hover:underline">Add a dataset</Link> to start.</p>
+        <p className="mt-10 text-zinc-400">Your knowledge base is empty. <Link href="/app" className="text-blue-400 hover:underline">Add a dataset</Link> to start.</p>
       ) : (
         <div className="mt-6 grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
           {datasets.map((d) => <DatasetCard key={d.id} d={d} />)}

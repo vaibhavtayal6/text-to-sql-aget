@@ -1,0 +1,56 @@
+# Production overlay for a single server (e.g. an Oracle Cloud "Always Free" VM).
+# It is layered ON TOP of docker-compose.yml; only the differences live here:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+#   internet ──:443 HTTPS──> caddy ──> frontend :3000 ──/api/*──> backend :8000
+#
+# Caddy is now the ONLY thing published to the internet: it gets and renews a free
+# Let's Encrypt certificate by itself. The frontend loses its public port.
+# Values like ${DOMAIN} come from the .env file next to this one (copy .env.example).
+
+x-logging: &logging           # Docker keeps container logs forever by default: cap them
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  backend:
+    logging: *logging
+    environment:
+      T2S_CORS_ORIGINS: https://${DOMAIN:?set DOMAIN in .env}
+      T2S_COOKIE_SECURE: "true"       # the session cookie is only ever sent over HTTPS
+      # Rate limits are per client IP. Requests arrive via caddy -> frontend, so uvicorn
+      # must read the real IP from X-Forwarded-For. Trusting every sender is safe ONLY
+      # because the backend has no public port and Caddy overwrites that header.
+      FORWARDED_ALLOW_IPS: "*"
+      # Public-demo protection, sized for a small free server and a free Gemini quota.
+      T2S_MAX_DOWNLOAD_MB: ${T2S_MAX_DOWNLOAD_MB:-100}
+      T2S_MAX_TABLE_ROWS: ${T2S_MAX_TABLE_ROWS:-500000}
+      T2S_MAX_QUESTIONS_PER_HOUR: ${T2S_MAX_QUESTIONS_PER_HOUR:-30}
+      T2S_GUEST_QUESTIONS_PER_HOUR: ${T2S_GUEST_QUESTIONS_PER_HOUR:-10}
+      T2S_GUESTS_PER_IP_PER_HOUR: ${T2S_GUESTS_PER_IP_PER_HOUR:-5}
+
+  frontend:
+    logging: *logging
+    ports: !reset []                  # no longer public: only caddy talks to it
+
+  caddy:
+    image: caddy:2-alpine
+    logging: *logging
+    ports:
+      - "80:80"                       # needed for the certificate challenge + redirect to HTTPS
+      - "443:443"
+      - "443:443/udp"                 # HTTP/3
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data              # certificates: keep them, or Let's Encrypt rate-limits you
+      - caddy-config:/config
+    depends_on: [frontend]
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:

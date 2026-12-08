@@ -6,7 +6,7 @@ const sans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
 const mono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"] });
 
 export const metadata: Metadata = {
-  title: "SQL Analyst Agent",
+  title: "Querent · AI analyst for your data",
   description: "Ask your data in plain English and watch an AI agent write, run and fix SQL.",
 };
 

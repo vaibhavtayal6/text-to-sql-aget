@@ -1,0 +1,20 @@
+# Caddy: HTTPS front door for Querent. {$VAR} values come from docker-compose.prod.yml.
+# Caddy obtains and renews the Let's Encrypt certificate for {$DOMAIN} automatically
+# and redirects http:// to https://.
+
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	# Streams (the agent's live steps) are flushed as they arrive: Caddy does this
+	# by itself for text/event-stream, and there is no response timeout by default.
+	reverse_proxy frontend:3000
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}

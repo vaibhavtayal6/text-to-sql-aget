@@ -6,10 +6,15 @@
  *
  * Chat history is paged: the sidebar shows the newest `chats_page_size` (20) chats
  * and "Load more" fetches the next page. Nothing is deleted automatically.
+ *
+ * Guests (no account) get the full app. After their first answer we offer, once per
+ * browser session, to save their chats by creating an account (see SaveChatsDialog).
  */
 
 import { useRouter } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+
+import { SaveChatsDialog } from "@/components/SaveChatsDialog";
 
 import { api, ApiError, type Chat, type Config, type Dataset, type User } from "./api";
 
@@ -28,7 +33,11 @@ type Workspace = {
   loadMoreChats: () => Promise<void>;
   newChat: (datasetId: string) => Promise<void>;
   logout: () => Promise<void>;
+  /** Guests only: suggest creating an account. `force` ignores "already asked this session". */
+  promptSave: (force?: boolean) => void;
 };
+
+const PROMPTED_KEY = "t2s-save-prompted";
 
 const WorkspaceContext = createContext<Workspace | null>(null);
 
@@ -47,6 +56,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [hasMoreChats, setHasMoreChats] = useState(false);
   const [search, setSearch] = useState("");
   const [provider, setProvider] = useState<string | null>(null);
+  const [saveOpen, setSaveOpen] = useState(false);
 
   const pageSize = config?.chats_page_size ?? 20;
 
@@ -129,9 +139,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(async () => {
+    if (user?.guest && !confirm("Leave guest mode? Your guest chats and datasets will be deleted.\n\nTip: create an account to keep them.")) return;
     await api.logout().catch(() => undefined);
-    router.replace("/login");
-  }, [router]);
+    router.replace("/");
+  }, [router, user?.guest]);
+
+  const promptSave = useCallback((force = false) => {
+    if (!user?.guest) return;
+    if (!force && sessionStorage.getItem(PROMPTED_KEY)) return;
+    sessionStorage.setItem(PROMPTED_KEY, "1");
+    setSaveOpen(true);
+  }, [user?.guest]);
 
   if (!user || !config) {
     return (
@@ -145,10 +163,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     <WorkspaceContext.Provider
       value={{
         user, config, datasets, chats, hasMoreChats, search, provider, setSearch,
-        setProvider, refreshDatasets, refreshChats, loadMoreChats, newChat, logout,
+        setProvider, refreshDatasets, refreshChats, loadMoreChats, newChat, logout, promptSave,
       }}
     >
       {children}
+      <SaveChatsDialog open={saveOpen} chats={chats.length} onClose={() => setSaveOpen(false)} />
     </WorkspaceContext.Provider>
   );
 }

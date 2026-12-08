@@ -3,12 +3,15 @@
 /**
  * Left sidebar: user workspace, search, navigation, the knowledge base (datasets),
  * and the user's recent chats (newest 20, then "Load more").
+ * It collapses to a narrow icon rail; the choice is remembered in localStorage.
  */
 
-import { Folder, Home, Library, LogOut, MessageSquare, MoreHorizontal, Pencil, Plus, Search, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  BookmarkCheck, Folder, Home, Library, LogOut, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Search, ShieldCheck, Trash2,
+} from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 
 import { api, type Chat } from "@/lib/api";
 import { useWorkspace } from "@/lib/workspace";
@@ -94,22 +97,81 @@ function ChatRow({ chat, active }: { chat: Chat; active: boolean }) {
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
+/* The collapsed flag lives in localStorage; useSyncExternalStore reads it safely
+   (false on the server, the saved value in the browser) and re-renders on change. */
+const COLLAPSED_KEY = "t2s_sidebar_collapsed";
+const collapsedListeners = new Set<() => void>();
+const collapsedStore = {
+  subscribe: (fn: () => void) => { collapsedListeners.add(fn); return () => { collapsedListeners.delete(fn); }; },
+  get: () => localStorage.getItem(COLLAPSED_KEY) === "1",
+  getServer: () => false,
+  set: (value: boolean) => { localStorage.setItem(COLLAPSED_KEY, value ? "1" : "0"); collapsedListeners.forEach((fn) => fn()); },
+};
+
+/** One square icon button in the collapsed rail, with the label as a tooltip. */
+function RailLink({ href, icon: Icon, label, active }: { href: string; icon: typeof Home; label: string; active?: boolean }) {
+  return (
+    <Link href={href} title={label} aria-label={label}
+      className={cx("flex size-10 items-center justify-center rounded-lg",
+        active ? "bg-white/[0.07] text-zinc-100" : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200")}>
+      <Icon className="size-[18px]" />
+    </Link>
+  );
+}
+
+/** The narrow version of the sidebar: just enough to navigate and to expand it again. */
+function CollapsedRail({ initials, onExpand }: { initials: string; onExpand: () => void }) {
+  const pathname = usePathname();
+  const { user, logout, promptSave } = useWorkspace();
+  return (
+    <aside className="flex h-dvh w-16 flex-none flex-col items-center gap-1 border-r border-line bg-side py-4">
+      <div className="mb-2 flex size-9 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-800 text-sm font-semibold" title={user.guest ? "Guest workspace" : user.name}>{initials}</div>
+      <button onClick={onExpand} title="Expand sidebar" aria-label="Expand sidebar"
+        className="flex size-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200">
+        <PanelLeftOpen className="size-[18px]" />
+      </button>
+      <RailLink href="/app" icon={Home} label="Add dataset" active={pathname === "/app"} />
+      <RailLink href="/kb" icon={Library} label="Knowledge base" active={pathname === "/kb"} />
+      <div className="flex-1" />
+      {user.guest && (
+        <button onClick={() => promptSave(true)} title="Save my chats" aria-label="Save my chats"
+          className="flex size-10 items-center justify-center rounded-lg text-blue-300 hover:bg-blue-950/40">
+          <BookmarkCheck className="size-[18px]" />
+        </button>
+      )}
+      <button onClick={logout} title={user.guest ? "Exit guest mode" : "Log out"} aria-label={user.guest ? "Exit guest mode" : "Log out"}
+        className="flex size-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200">
+        <LogOut className="size-[18px]" />
+      </button>
+    </aside>
+  );
+}
+
 export function Sidebar() {
   const pathname = usePathname();
-  const { user, config, datasets, chats, hasMoreChats, loadMoreChats, search, setSearch, provider, setProvider, logout } = useWorkspace();
+  const { user, config, datasets, chats, hasMoreChats, loadMoreChats, search, setSearch, provider, setProvider, logout, promptSave } = useWorkspace();
   const [loadingMore, setLoadingMore] = useState(false);
   const shownDatasets = datasets.filter((d) => d.label.toLowerCase().includes(search.toLowerCase()));
   const totalChats = datasets.reduce((n, d) => n + d.chats, 0);
   const initials = user.name.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
 
+  const collapsed = useSyncExternalStore(collapsedStore.subscribe, collapsedStore.get, collapsedStore.getServer);
+  const toggle = collapsedStore.set;
+
+  if (collapsed) return <CollapsedRail initials={initials} onExpand={() => toggle(false)} />;
+
   return (
     <aside className="flex h-dvh w-72 flex-none flex-col border-r border-line bg-side">
       <div className="flex items-center gap-3 px-5 pb-3 pt-5">
         <div className="flex size-9 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-800 text-sm font-semibold">{initials}</div>
-        <div className="min-w-0">
-          <div className="truncate font-semibold leading-tight">{user.name}&apos;s workspace</div>
+        <div className="min-w-0 flex-1">
+          <div className="truncate font-semibold leading-tight">{user.guest ? "Guest workspace" : `${user.name}'s workspace`}</div>
           <div className="text-xs text-zinc-500">{plural(datasets.length, "dataset")} · {plural(totalChats, "chat")}</div>
         </div>
+        <button onClick={() => toggle(true)} title="Collapse sidebar" aria-label="Collapse sidebar"
+          className="rounded-md p-1.5 text-zinc-500 hover:bg-white/5 hover:text-zinc-200">
+          <PanelLeftClose className="size-[18px]" />
+        </button>
       </div>
 
       <div className="px-4">
@@ -120,10 +182,10 @@ export function Sidebar() {
       </div>
 
       <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-3">
-        <NavLink href="/" icon={Home} active={pathname === "/"}>Add dataset</NavLink>
+        <NavLink href="/app" icon={Home} active={pathname === "/app"}>Add dataset</NavLink>
         <NavLink href="/kb" icon={Library} active={pathname === "/kb"}>Knowledge base</NavLink>
 
-        <Section action={<Link href="/" aria-label="Add dataset" className="rounded p-0.5 hover:bg-white/10"><Plus className="size-3.5" /></Link>}>
+        <Section action={<Link href="/app" aria-label="Add dataset" className="rounded p-0.5 hover:bg-white/10"><Plus className="size-3.5" /></Link>}>
           Datasets
         </Section>
         {shownDatasets.length === 0 && <p className="px-3 text-xs text-zinc-500">{search ? "No dataset matches." : "No datasets yet."}</p>}
@@ -152,6 +214,14 @@ export function Sidebar() {
         )}
       </nav>
 
+      {user.guest && (
+        <div className="mx-3 mb-3 rounded-xl border border-blue-900/60 bg-blue-950/30 p-3">
+          <div className="flex items-center gap-2 text-sm font-medium text-blue-200"><BookmarkCheck className="size-4" /> Guest mode</div>
+          <p className="mt-1 text-xs leading-snug text-zinc-400">Chats are temporary. Create an account to keep them.</p>
+          <Button variant="primary" className="mt-2 w-full py-1.5 text-xs" onClick={() => promptSave(true)}>Save my chats</Button>
+        </div>
+      )}
+
       <div className="space-y-3 border-t border-line px-4 py-3">
         <div className="flex items-center gap-2 text-xs text-zinc-400">
           <span>Model</span>
@@ -168,9 +238,9 @@ export function Sidebar() {
           Read-only · on-topic only · ≤{config.limits.max_rows} rows · ≤{config.limits.query_timeout_s}s/query · ≤{config.limits.max_steps} steps
         </p>
         <div className="flex items-center gap-2">
-          <div className="min-w-0 flex-1 truncate text-xs text-zinc-400" title={user.email}>{user.email}</div>
+          <div className="min-w-0 flex-1 truncate text-xs text-zinc-400" title={user.email}>{user.guest ? "Not signed in" : user.email}</div>
           <button onClick={logout} className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-zinc-400 hover:bg-white/5 hover:text-zinc-200">
-            <LogOut className="size-3.5" /> Log out
+            <LogOut className="size-3.5" /> {user.guest ? "Exit guest mode" : "Log out"}
           </button>
         </div>
       </div>

@@ -1,4 +1,4 @@
-# SQL Analyst Agent: ask your data in plain English, watch the agent reason
+# Querent: a SQL analyst agent — ask your data in plain English, watch the agent reason
 
 An LLM agent that turns *"which cohort had the best retention last quarter?"* into
 SQL, runs it **read-only in a sandbox**, **fixes its own mistakes**, and answers,
@@ -31,7 +31,7 @@ user accounts with private chat history · `docker compose up` to run it all.
 | **Scope guardrail + isolation** | `agent.py`, `history.py` | Answers only from the chat's own dataset: off-topic questions, prompt injection and write requests are declined by a control tool, and an answer no data backs is never shown. Each chat is bound to one dataset, verified on every access. |
 | **Accounts + private history** | `backend/auth.py`, `backend/api.py` | scrypt password hashes, opaque session tokens stored only as SHA-256, httpOnly cookie, server-side logout. Someone else's chat or dataset is a 404, never a 403, so ids can't be probed. |
 | **Live streaming UI** | `frontend/`, `api.py: /ask` | Each loop step is pushed as a Server-Sent Event and drawn on the activity timeline as it happens. |
-| **Tested offline** | `backend/test_*.py` | 92 tests. A scripted fake LLM drives the loop deterministically, for free. |
+| **Tested offline** | `backend/test_*.py` | 99 tests. A scripted fake LLM drives the loop deterministically, for free. |
 
 ```mermaid
 flowchart LR
@@ -61,14 +61,15 @@ text-to-sql/
 │   ├── sources.py        Kaggle / Hugging Face / URL import            (CP9)
 │   ├── history.py        datasets → chats → messages, isolation        (CP10, CP11)
 │   ├── present.py        charts, suggestions, report export            (CP10)
-│   ├── auth.py           accounts, password hashing, sessions          (CP12)
+│   ├── auth.py           accounts, guests, password hashing, sessions  (CP12)
 │   ├── api.py            FastAPI: REST + live SSE stream               (CP12)
 │   └── test_*.py         offline tests
 └── frontend/             Next.js: what the user sees                   (CP12)
     ├── proxy.ts          no session cookie → /login
     ├── app/api/[...path] same-origin proxy to the backend (streams SSE)
-    ├── app/login         log in / create account
-    ├── app/(app)/        home (add dataset), /kb, /datasets/[id], /chats/[id]
+    ├── app/page.tsx      public landing page (hero + live product preview)
+    ├── app/login         log in / create account / continue as guest
+    ├── app/(app)/        /app (add dataset), /kb, /datasets/[id], /chats/[id]
     ├── components/       Sidebar, ActivityTimeline, AnswerCard, ui
     └── lib/              api.ts (typed client + SSE reader), workspace.tsx (app state)
 ```
@@ -77,17 +78,20 @@ text-to-sql/
 **Everything in Docker** (needs only Docker):
 ```bash
 cp backend/.env.example backend/.env     # paste GEMINI_API_KEY (or set LLM_PROVIDER=ollama)
-docker compose up --build                # -> http://localhost:3000, create an account
+docker compose up --build                # -> http://localhost:3088 (try as a guest, or sign up)
 ```
+
+**On the internet for $0:** one Oracle Cloud "Always Free" server, the same compose file plus
+Caddy for automatic HTTPS. Step-by-step guide: [`DEPLOY.md`](DEPLOY.md).
 
 **Development** (hot reload, two terminals):
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r backend/requirements.txt
-cd backend && ../.venv/bin/python -m pytest -q          # 92 offline tests
-../.venv/bin/uvicorn api:app --reload --port 8000       # terminal 1: API
+cd backend && ../.venv/bin/python -m pytest -q          # 99 offline tests
+../.venv/bin/uvicorn api:app --reload --port 8001       # terminal 1: API
 cd frontend && npm install && npm run dev               # terminal 2: http://localhost:3000
 ```
-The frontend finds the API through `BACKEND_URL` (default `http://localhost:8000`).
+The frontend finds the API through `BACKEND_URL` (default `http://localhost:8001`; port 8000 is often taken by another project). If a different server answers there, the app says so instead of failing with a generic error.
 
 **CLI and evals** (from `backend/`):
 ```bash
@@ -624,6 +628,19 @@ browser ──POST /api/chats/{id}/ask──> Next.js proxy ──> FastAPI
 
 **"Show the user's previous chats, with a limit":** the sidebar loads the newest **20** chats (`T2S_CHATS_PAGE_SIZE`), and **Load more** fetches the next page with `GET /api/chats?limit=20&offset=20`. Paging uses `LIMIT n+1`: the backend asks for one extra row to know whether there is more, without a second `COUNT` query. Search runs on the server over chat titles **and** message text.
 
+### Try it without an account (guest mode)
+The landing page's **Get started** opens the app at once, with no sign-up wall. After the first answer, a popup offers to **save your chats** by creating an account.
+
+| Decision | Why |
+|---|---|
+| A guest is a **real user row** (`is_guest = 1`, no usable password) with a normal session cookie | Every isolation check (owner filters, `warehouse_for`) works unchanged. There is no second "anonymous" code path to get wrong. |
+| **Sign up** from guest mode upgrades the same user id in place | Nothing has to be copied, so nothing can be lost. The datasets and chats were already that user's. |
+| **Log in** from guest mode moves the guest's datasets and chats to the account | Both sides may have the shared Demo, so the two are merged instead of duplicated. |
+| A new session token after every sign-up or login | Prevents session fixation: a token issued before login never becomes a logged-in token. |
+| "Exit guest mode" deletes the guest's data; guests whose session expired are purged | Nobody could ever reach that data again, so keeping it would only cost disk space. |
+| Guests get a smaller question budget (`T2S_GUEST_QUESTIONS_PER_HOUR`, 20) and at most 20 new guest sessions per IP per hour | Anonymous use costs API quota. The limits protect it without a sign-up wall. |
+| The popup is shown once per browser session (`sessionStorage`), and "Save my chats" in the sidebar opens it on demand | It asks at the moment there is something worth saving, and doesn't nag. |
+
 ### Tests and verification
 * `test_api.py` drives the real FastAPI app with a scripted fake LLM. It covers:
   * signup, login and logout, and that logout revokes the session;
@@ -633,7 +650,8 @@ browser ──POST /api/chats/{id}/ask──> Next.js proxy ──> FastAPI
   * upload guards (path traversal, file type, `sqlite_master`);
   * paging (25 chats → 20 + `has_more`, then 5);
   * the SSE stream, with a self-correction and persistence;
-  * an off-topic decline.
+  * an off-topic decline;
+  * guest mode: sign-up keeps the chats, login moves them (Demo merged), exit deletes them, expired guests are purged, the smaller budget.
 * End to end in a real browser (Playwright):
   * sign up and add the demo;
   * a live question with the timeline growing, then a chart;

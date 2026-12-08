@@ -1,6 +1,6 @@
 # Frontend (Next.js)
 
-The web app for the SQL Analyst Agent. See the root `README.md`, Checkpoint 12.
+The web app for Querent, the SQL analyst agent. See the root `README.md`, Checkpoint 12.
 
 ```bash
 npm install
